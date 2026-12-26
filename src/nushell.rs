@@ -21,6 +21,9 @@ pub fn run(parent_pid: i32, find_envrc: impl FnOnce() -> Option<PathBuf>) {
     let envrc_dir = match find_envrc() {
         Some(dir) => dir,
         None => {
+            if let Ok(current) = env::var("__DIRENV_INSTANT_CURRENT_DIR") {
+                detach_daemon(&get_socket_path(&PathBuf::from(current)), parent_pid);
+            }
             state.push(("__DIRENV_INSTANT_CURRENT_DIR", None));
             // direnv emits unset directives for previously-set vars; capture
             // those to a per-pid file so the hook can apply them.

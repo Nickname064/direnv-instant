@@ -29,6 +29,9 @@ pub fn run() {
     let envrc_dir = match find_envrc() {
         Some(dir) => dir,
         None => {
+            if let Ok(current) = env::var("__DIRENV_INSTANT_CURRENT_DIR") {
+                detach_daemon(&get_socket_path(&PathBuf::from(current)), parent_pid);
+            }
             shell.unset_var("__DIRENV_INSTANT_CURRENT_DIR");
             run_direnv_sync(direnv, shell, false);
             return;
