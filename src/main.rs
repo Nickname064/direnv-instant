@@ -3,6 +3,7 @@ mod daemon;
 mod mux;
 mod nushell;
 mod proc;
+mod progress;
 mod shell;
 
 use std::env;

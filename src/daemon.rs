@@ -26,8 +26,12 @@ use std::{env, thread};
 
 use crate::mux::{self, Multiplexer};
 use crate::proc::Watched;
+use crate::progress::{Bar, current_tty};
 use crate::shell::Shell;
 
+/// Quick reloads finish before this and never show a bar.
+const PROGRESS_DELAY: Duration = Duration::from_secs(1);
+const ERROR_LINGER: Duration = Duration::from_secs(3);
 /// How long the daemon waits with no live shell before giving up.
 const ORPHAN_GRACE: Duration = Duration::from_secs(1);
 /// How long `start` waits for the daemon to take hold of the shell's process.
@@ -35,7 +39,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct Clients {
-    shells: Vec<(Watched, bool)>,
+    shells: Vec<(Watched, bool, Option<Bar>)>,
     empty_since: Option<Instant>,
     /// Set once the daemon has decided to stop; no more registrations.
     retired: bool,
@@ -44,7 +48,7 @@ struct Clients {
 }
 
 impl Clients {
-    fn register(&mut self, pid: i32, wants_signal: bool) -> bool {
+    fn register(&mut self, pid: i32, wants_signal: bool, tty: Option<&str>) -> bool {
         if self.retired {
             return false;
         }
@@ -55,7 +59,8 @@ impl Clients {
         let Some(shell) = Watched::open(pid) else {
             return false;
         };
-        self.shells.push((shell, wants_signal));
+        self.shells
+            .push((shell, wants_signal, tty.and_then(Bar::open)));
         self.empty_since = None;
         true
     }
@@ -127,6 +132,7 @@ fn create_temp_file(runtime_dir: &Path, prefix: &str) -> std::io::Result<PathBuf
 
 pub struct DaemonContext {
     pub parent_pid: i32,
+    pub tty: Option<String>,
     pub runtime_dir: PathBuf,
     pub socket_path: PathBuf,
     pub env_file: PathBuf,
@@ -148,6 +154,7 @@ impl DaemonContext {
 
         Ok(Self {
             parent_pid,
+            tty: None,
             socket_path: runtime_dir.join("daemon.sock"),
             env_file: runtime_dir.join("env"),
             stderr_file: runtime_dir.join("env.stderr"),
@@ -196,7 +203,13 @@ pub fn register_shell(socket_path: &Path, shell_pid: i32, shell: Shell) -> bool 
     let ask = || -> std::io::Result<bool> {
         let mut stream = UnixStream::connect(socket_path)?;
         stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        stream.write_all(format!("REGISTER {shell_pid} {wants_signal}\n").as_bytes())?;
+        stream.write_all(
+            format!(
+                "REGISTER {shell_pid} {wants_signal} {}\n",
+                current_tty().unwrap_or_default()
+            )
+            .as_bytes(),
+        )?;
         let mut reply = String::new();
         BufReader::new(stream).read_line(&mut reply)?;
         Ok(reply == "OK\n")
@@ -224,6 +237,9 @@ pub fn start_daemon(direnv_cmd: &str, mut ctx: DaemonContext) {
         }
         let _ = remove_file(&ctx.socket_path); // Stale socket
     }
+
+    // Look this up before stdio is redirected away from the terminal.
+    ctx.tty = current_tty();
 
     let Ok((ready_rx, ready_tx)) = pipe() else {
         eprintln!("direnv-instant: Failed to create pipe");
@@ -310,9 +326,10 @@ fn handle_connection(
             let mut args = rest.split_whitespace();
             let pid = args.next().and_then(|p| p.parse::<i32>().ok());
             let wants_signal = args.next() == Some("1");
+            let tty = args.next();
             let ok = pid.is_some_and(|pid| {
                 let mut c = clients.lock().expect("Failed to lock");
-                c.register(pid, wants_signal)
+                c.register(pid, wants_signal, tty)
             });
             let _ = stream.write_all(if ok { b"OK\n" } else { b"ERR\n" });
         } else if let Some(stripped) = line.strip_prefix("STOP ") {
@@ -371,10 +388,11 @@ fn run_direnv(direnv_cmd: &str, ctx: &mut DaemonContext, ready: OwnedFd) {
 
     let listener = UnixListener::bind(&ctx.socket_path).expect("Failed to bind socket");
     let clients = Arc::new(Mutex::new(Clients::default()));
-    clients
-        .lock()
-        .expect("Failed to lock")
-        .register(ctx.parent_pid, ctx.shell != Shell::Nushell);
+    clients.lock().expect("Failed to lock").register(
+        ctx.parent_pid,
+        ctx.shell != Shell::Nushell,
+        ctx.tty.as_deref(),
+    );
     write_state(ctx, "loading", &ctx.temp_stderr);
     let _ = write(&ready, b"1");
     drop(ready);
@@ -445,6 +463,11 @@ fn copy_pty_to_logfile(
             if c.retired {
                 return false;
             }
+            if start.elapsed() >= PROGRESS_DELAY {
+                for bar in c.shells.iter_mut().filter_map(|s| s.2.as_mut()) {
+                    bar.busy();
+                }
+            }
         }
 
         // Jobs that ignore SIGINT can hold the PTY open after Ctrl-C, so
@@ -501,6 +524,18 @@ fn copy_pty_to_logfile(
     }
 }
 
+fn finish_progress(clients: &Mutex<Clients>, failed: bool) {
+    let mut shells = std::mem::take(&mut clients.lock().expect("Failed to lock").shells);
+    if failed {
+        for bar in shells.iter_mut().filter_map(|s| s.2.as_mut()) {
+            bar.error();
+        }
+        if shells.iter().any(|s| s.2.is_some()) {
+            thread::sleep(ERROR_LINGER);
+        }
+    }
+}
+
 fn was_interrupted(status: Option<WaitStatus>) -> bool {
     matches!(status, Some(WaitStatus::Signaled(_, Signal::SIGINT, _)))
 }
@@ -545,6 +580,7 @@ fn parent_process(
         (done, status)
     };
     if !completed {
+        clients.lock().expect("Failed to lock").shells.clear();
         kill_build(child);
         // Abandoned builds restart on the next visit; cancelled ones do not.
         let cancelled = clients.lock().expect("Failed to lock").cancelled;
@@ -616,10 +652,11 @@ fn parent_process(
     // Notify shells if we have anything to show
     if has_stderr || has_env {
         let c = clients.lock().expect("Failed to lock");
-        for (shell, wants_signal) in &c.shells {
+        for (shell, wants_signal, _) in &c.shells {
             if *wants_signal {
                 shell.signal(Signal::SIGUSR1);
             }
         }
     }
+    finish_progress(&clients, state == "failed");
 }
