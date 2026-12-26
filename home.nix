@@ -22,6 +22,7 @@ let
     ;
 
   inherit (lib.types)
+    bool
     int
     listOf
     nullOr
@@ -64,6 +65,21 @@ in
         default = 4;
         example = 1;
       };
+      progress_bar = mkOption {
+        description = "Terminal progress bar while loading. null detects the terminal.";
+        type = nullOr bool;
+        default = null;
+      };
+      notifications = mkOption {
+        description = "Notification after a slow load. null detects the terminal.";
+        type = nullOr bool;
+        default = null;
+      };
+      notify_after = mkOption {
+        description = "Seconds a load must take before it notifies. 0 disables notifications.";
+        type = lib.types.ints.unsigned;
+        default = 15;
+      };
       kitty_launch_args = mkOption {
         description = "Arguments passed to kitty launch before the watch command";
         type = listOf str;
@@ -103,6 +119,13 @@ in
               --set-default DIRENV_INSTANT_USE_CACHE ${if cfg.settings.use_cache then "1" else "0"} \
               --set-default DIRENV_INSTANT_MUX_DELAY ${builtins.toString cfg.settings.mux_delay} \
               --set-default DIRENV_INSTANT_KITTY_LAUNCH_ARGS ${lib.escapeShellArg (lib.concatStringsSep "\n" cfg.settings.kitty_launch_args)} \
+              ${optionalString (cfg.settings.progress_bar != null)
+                "--set-default DIRENV_INSTANT_PROGRESS ${if cfg.settings.progress_bar then "1" else "0"}"
+              } \
+              ${optionalString (cfg.settings.notifications != null)
+                "--set-default DIRENV_INSTANT_NOTIFY ${if cfg.settings.notifications then "1" else "0"}"
+              } \
+              --set-default DIRENV_INSTANT_NOTIFY_AFTER ${builtins.toString cfg.settings.notify_after} \
               ${optionalString (
                 cfg.settings.debug_log != null
               ) "--set-default DIRENV_INSTANT_DEBUG_LOG '${cfg.settings.debug_log}'"}

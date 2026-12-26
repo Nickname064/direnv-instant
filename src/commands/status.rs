@@ -3,6 +3,7 @@ use crate::mux::mux_delay_ms;
 use crate::nushell::json_escape;
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
@@ -113,5 +114,25 @@ pub fn attach() {
             super::watch::run(&log, &socket);
         }
         _ => eprintln!("direnv-instant: nothing is loading (see `direnv-instant log`)"),
+    }
+}
+
+/// Print the output of the running load, else of the last slow or failed one.
+pub fn log() {
+    let Some(dir) = envrc_dir() else {
+        eprintln!("direnv-instant: no .envrc here");
+        return;
+    };
+    let runtime = get_runtime_dir(&dir);
+    let running = UnixStream::connect(get_socket_path(&dir)).is_ok();
+    let path = match read_state(&runtime) {
+        Some((_, _, path)) if running => path,
+        _ => runtime.join("build.log"),
+    };
+    match fs::read(path) {
+        Ok(bytes) => {
+            let _ = std::io::stdout().write_all(&bytes);
+        }
+        Err(_) => eprintln!("direnv-instant: no log yet"),
     }
 }
