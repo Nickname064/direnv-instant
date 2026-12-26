@@ -2,6 +2,7 @@ mod commands;
 mod daemon;
 mod mux;
 mod nushell;
+mod proc;
 mod shell;
 
 use std::env;
@@ -12,6 +13,8 @@ fn main() {
     match args.get(1).map(|s| s.as_str()) {
         Some("start") => commands::start::run(),
         Some("stop") => commands::stop::run(),
+        Some("status") => commands::status::status(),
+        Some("attach") => commands::status::attach(),
         Some("watch") => {
             if args.len() < 4 {
                 eprintln!("Usage: {} watch <fifo_path> <socket_path>", args[0]);
@@ -27,7 +30,7 @@ fn main() {
             commands::hook::run(&args[2]);
         }
         _ => {
-            eprintln!("Usage: {} <start|stop|watch|hook>", args[0]);
+            eprintln!("Usage: {} <start|stop|status|attach|watch|hook>", args[0]);
             std::process::exit(1);
         }
     }

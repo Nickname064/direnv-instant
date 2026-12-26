@@ -25,24 +25,60 @@ def --env _direnv_instant_apply [data: record] {
     if not ($to_load | is-empty) { load-env $to_load }
 }
 
-def --env _direnv_instant_show_stderr [] {
-    let f = ($env.__DIRENV_INSTANT_STDERR_FILE? | default "")
-    if ($f | is-empty) or not ($f | path exists) { return }
-    let content = (open --raw $f)
-    if not ($content | is-empty) { print --stderr $content }
-    rm --force $f
+# Only failures are printed; everything else is up to your prompt. This runs
+# from shell hooks, so nothing is printed over a foreground program.
+def --env _direnv_instant_report [status: record] {
+    if ($status.state? | default "") != "failed" { return }
+    if $status.tail == ($env.__DIRENV_INSTANT_SEEN? | default "") { return }
+    $env.__DIRENV_INSTANT_SEEN = $status.tail
+    print --stderr $"direnv: failed\n($status.tail)"
+}
+
+def _direnv_instant_envrc []: nothing -> string {
+    mut dir = $env.PWD
+    loop {
+        if ($dir | path join ".envrc" | path exists) { return $dir }
+        let parent = ($dir | path dirname)
+        if $parent == $dir { return "" }
+        $dir = $parent
+    }
+    ""
+}
+
+def _direnv_instant_stamp [dir: string]: nothing -> record {
+    {dir: $dir, modified: (%ls -D ($dir | path join ".envrc") | get 0.modified)}
+}
+
+# Remember the stop, or the next prompt would start the load again. It lasts
+# until this shell leaves the directory or .envrc changes.
+def --env "direnv-instant stop" [] {
+    let dir = (_direnv_instant_envrc)
+    ^direnv-instant stop
+    if $dir != "" { $env.__DIRENV_INSTANT_STOPPED = (_direnv_instant_stamp $dir) }
+}
+
+def _direnv_instant_stopped []: nothing -> bool {
+    let stopped = $env.__DIRENV_INSTANT_STOPPED?
+    if $stopped == null { return false }
+    let dir = (_direnv_instant_envrc)
+    $dir != "" and (_direnv_instant_stamp $dir) == $stopped
 }
 
 def --env _direnv_instant_hook [] {
     $env.DIRENV_INSTANT_SHELL = "nu"
     $env.DIRENV_INSTANT_SHELL_PID = ($nu.pid | into string)
+    # Read before `start`, which may begin a new run and replace the state.
+    let before = (^direnv-instant status | from json)
     let cached = (_direnv_instant_load_file ($env.__DIRENV_INSTANT_ENV_FILE? | default ""))
-    let raw = (^direnv-instant start | str trim)
+    let stopped = (_direnv_instant_stopped)
+    # Forget a stop once it no longer applies.
+    if not $stopped { $env.__DIRENV_INSTANT_STOPPED = null }
+    let raw = if $stopped { "" } else { ^direnv-instant start | str trim }
     let state = if ($raw | is-empty) { {} } else { $raw | from json }
     let next_file = ($state.__DIRENV_INSTANT_ENV_FILE? | default ($env.__DIRENV_INSTANT_ENV_FILE? | default ""))
     let fresh = (_direnv_instant_load_file $next_file)
     _direnv_instant_apply ($cached | merge $state | merge $fresh)
-    _direnv_instant_show_stderr
+    _direnv_instant_report $before
 }
 
 export-env {

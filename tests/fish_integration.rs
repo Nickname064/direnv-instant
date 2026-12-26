@@ -1,4 +1,4 @@
-//! Fish hook integration: synchronous and async modes.
+//! Fish hook integration.
 
 mod common;
 use common::*;
@@ -13,9 +13,9 @@ fn fish_hook() -> String {
 }
 
 #[test]
-fn fish_runs_direnv_synchronously() {
+fn fish_without_multiplexer_does_not_block() {
     require!("fish");
-    let sb = Sandbox::new("sleep 1\nexport FISH_TEST=success\n").unwrap();
+    let sb = Sandbox::new("sleep 5\nexport FISH_TEST=success\n").unwrap();
 
     let script = format!(
         r#"{hook}
@@ -41,17 +41,14 @@ end
         .unwrap();
     let elapsed = t0.elapsed();
 
-    assert!(
-        elapsed.as_secs_f64() >= 0.9,
-        "returned too quickly: {elapsed:?}"
-    );
+    assert!(elapsed.as_secs_f64() < 4.0, "blocked: {elapsed:?}");
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("FISH_TEST=success"), "{stdout}");
+    assert!(stdout.contains("FISH_TEST not set"), "{stdout}");
 }
 
 #[test]

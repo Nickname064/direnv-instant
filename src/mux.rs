@@ -28,6 +28,10 @@ pub enum Multiplexer {
 
 impl Multiplexer {
     pub fn detect() -> Option<Self> {
+        if env::var_os("DIRENV_NO_MULTIPLEXER").is_some() {
+            return None;
+        }
+
         if env::var("TMUX").is_ok() {
             return Some(Self::Tmux);
         }

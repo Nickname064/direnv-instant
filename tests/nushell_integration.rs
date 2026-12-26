@@ -34,6 +34,8 @@ source {hook}
 
 cd {dir}
 _direnv_instant_hook
+sleep 2sec
+_direnv_instant_hook
 print $"enter=($env.NU_TEST_VAR? | default '<unset>')"
 
 cd /

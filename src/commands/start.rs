@@ -1,8 +1,8 @@
+use crate::commands::status::{forget_cancelled, is_cancelled};
 use crate::daemon::{
-    DaemonContext, detach_daemon, direnv_export_command, get_socket_path, notify_daemon,
+    DaemonContext, detach_daemon, direnv_export_command, get_socket_path, register_shell,
     start_daemon,
 };
-use crate::mux::Multiplexer;
 use crate::nushell;
 use crate::shell::Shell;
 use nix::unistd::getppid;
@@ -35,6 +35,9 @@ pub fn run() {
         }
     };
 
+    let arriving =
+        env::var_os("__DIRENV_INSTANT_CURRENT_DIR").is_none_or(|c| c != envrc_dir.as_os_str());
+
     // Check if we need to restart daemon (different directory)
     if let Ok(current) = env::var("__DIRENV_INSTANT_CURRENT_DIR") {
         let current_dir = PathBuf::from(&current);
@@ -48,12 +51,6 @@ pub fn run() {
         "__DIRENV_INSTANT_CURRENT_DIR",
         &envrc_dir.display().to_string(),
     );
-
-    // If not in a multiplexer, just run direnv synchronously
-    if Multiplexer::detect().is_none() {
-        run_direnv_sync(direnv, shell, true);
-        return;
-    }
 
     // Set up daemon context
     let ctx = match DaemonContext::new(parent_pid, envrc_dir, shell) {
@@ -73,8 +70,11 @@ pub fn run() {
         &ctx.stderr_file.display().to_string(),
     );
 
-    // Check if daemon is already running
-    if ctx.socket_path.exists() && notify_daemon(&ctx.socket_path, parent_pid) {
+    if arriving {
+        forget_cancelled(&ctx.runtime_dir);
+    }
+    // Join a running daemon, and don't restart a load the user cancelled.
+    if register_shell(&ctx.socket_path, parent_pid, shell) || is_cancelled(&ctx.runtime_dir) {
         return;
     }
 

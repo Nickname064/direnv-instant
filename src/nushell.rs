@@ -6,13 +6,11 @@
 //! `direnv export json` so the hook can parse it directly.
 
 use crate::daemon::{
-    DaemonContext, direnv_export_command, get_runtime_dir, get_socket_path, start_daemon,
-    stop_daemon,
+    DaemonContext, detach_daemon, direnv_export_command, get_socket_path, register_shell,
+    start_daemon,
 };
-use crate::mux::Multiplexer;
 use crate::shell::Shell;
 use std::env;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -34,27 +32,17 @@ pub fn run(parent_pid: i32, find_envrc: impl FnOnce() -> Option<PathBuf>) {
         }
     };
 
-    if let Ok(current) = env::var("__DIRENV_INSTANT_CURRENT_DIR") {
-        let cd = PathBuf::from(&current);
-        if cd != envrc_dir {
-            stop_daemon(&get_socket_path(&cd));
-        }
+    let previous = env::var("__DIRENV_INSTANT_CURRENT_DIR")
+        .ok()
+        .map(PathBuf::from);
+    let arriving = previous.as_ref() != Some(&envrc_dir);
+    if let Some(cd) = previous.filter(|_| arriving) {
+        detach_daemon(&get_socket_path(&cd), parent_pid);
     }
     state.push((
         "__DIRENV_INSTANT_CURRENT_DIR",
         Some(envrc_dir.display().to_string()),
     ));
-
-    if Multiplexer::detect().is_none() {
-        let runtime = get_runtime_dir(&envrc_dir);
-        let _ = std::fs::create_dir_all(&runtime);
-        let env_file = runtime.join("env");
-        if let Some(p) = capture_direnv_export(direnv, true, Some(&env_file)) {
-            state.push(("__DIRENV_INSTANT_ENV_FILE", Some(p.display().to_string())));
-        }
-        emit_record(&state);
-        return;
-    }
 
     let ctx = match DaemonContext::new(parent_pid, envrc_dir, Shell::Nushell) {
         Ok(ctx) => ctx,
@@ -73,9 +61,12 @@ pub fn run(parent_pid: i32, find_envrc: impl FnOnce() -> Option<PathBuf>) {
         Some(ctx.stderr_file.display().to_string()),
     ));
 
-    let already_running = ctx.socket_path.exists() && UnixStream::connect(&ctx.socket_path).is_ok();
+    if arriving {
+        crate::commands::status::forget_cancelled(&ctx.runtime_dir);
+    }
+    let already_running = register_shell(&ctx.socket_path, parent_pid, Shell::Nushell);
     emit_record(&state);
-    if !already_running {
+    if !already_running && !crate::commands::status::is_cancelled(&ctx.runtime_dir) {
         start_daemon(direnv, ctx);
     }
 }
@@ -123,7 +114,7 @@ fn capture_direnv_export(
 }
 
 /// Minimal JSON string escape (no dep on serde_json).
-fn json_escape(s: &str) -> String {
+pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {

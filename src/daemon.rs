@@ -2,11 +2,13 @@ use nix::errno::Errno;
 use nix::libc;
 use nix::pty::{ForkptyResult, Winsize, forkpty};
 use nix::sys::select::{FdSet, select};
-use nix::sys::signal::{Signal, kill};
+use nix::sys::signal::{Signal, kill, killpg};
 use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
 use nix::sys::time::{TimeVal, TimeValLike};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
-use nix::unistd::{ForkResult, Pid, dup2_stderr, dup2_stdin, dup2_stdout, fork, read, setsid};
+use nix::unistd::{
+    ForkResult, Pid, dup2_stderr, dup2_stdin, dup2_stdout, fork, pipe, read, setsid, write,
+};
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::OsString;
 use std::fs::{File, remove_file};
@@ -18,12 +20,64 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use std::{env, thread};
 
 use crate::mux::{self, Multiplexer};
+use crate::proc::Watched;
 use crate::shell::Shell;
+
+/// How long the daemon waits with no live shell before giving up.
+const ORPHAN_GRACE: Duration = Duration::from_secs(1);
+/// How long `start` waits for the daemon to take hold of the shell's process.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct Clients {
+    shells: Vec<(Watched, bool)>,
+    empty_since: Option<Instant>,
+    /// Set once the daemon has decided to stop; no more registrations.
+    retired: bool,
+    /// The user asked for the stop, as opposed to every shell going away.
+    cancelled: bool,
+}
+
+impl Clients {
+    fn register(&mut self, pid: i32, wants_signal: bool) -> bool {
+        if self.retired {
+            return false;
+        }
+        self.shells.retain(|(s, ..)| s.alive());
+        if self.shells.iter().any(|(s, ..)| s.pid == pid) {
+            return true;
+        }
+        let Some(shell) = Watched::open(pid) else {
+            return false;
+        };
+        self.shells.push((shell, wants_signal));
+        self.empty_since = None;
+        true
+    }
+
+    /// Drop dead shells and retire once none has been left for a while.
+    fn reap(&mut self, socket_path: &Path) {
+        self.shells.retain(|(s, ..)| s.alive());
+        if !self.shells.is_empty() {
+            self.empty_since = None;
+        } else if self.empty_since.get_or_insert_with(Instant::now).elapsed() >= ORPHAN_GRACE {
+            self.retire(socket_path);
+        }
+    }
+
+    /// Remove the socket under the lock, so the next `start` makes a new daemon.
+    fn retire(&mut self, socket_path: &Path) {
+        if !self.retired {
+            self.retired = true;
+            let _ = remove_file(socket_path);
+        }
+    }
+}
 
 const PTY_WINSIZE: Winsize = Winsize {
     ws_row: 24,
@@ -114,11 +168,18 @@ impl DaemonContext {
     }
 }
 
+fn write_state(ctx: &DaemonContext, state: &str, log: &Path) {
+    let tmp = ctx.runtime_dir.join("state.tmp");
+    let body = format!("{}\n{}\n{}\n", std::process::id(), state, log.display());
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, ctx.runtime_dir.join("state"));
+    }
+}
+
 struct Cleanup<'a>(&'a DaemonContext);
 impl Drop for Cleanup<'_> {
     fn drop(&mut self) {
         let ctx = self.0;
-        let _ = remove_file(&ctx.socket_path);
         // Clean up temp files if they weren't renamed
         let _ = remove_file(&ctx.temp_file);
         let _ = remove_file(&ctx.temp_stderr);
@@ -129,8 +190,18 @@ fn send_daemon_message(socket_path: &Path, message: &str) -> std::io::Result<()>
     UnixStream::connect(socket_path).and_then(|mut stream| stream.write_all(message.as_bytes()))
 }
 
-pub fn notify_daemon(socket_path: &Path, shell_pid: i32) -> bool {
-    send_daemon_message(socket_path, &format!("NOTIFY {shell_pid}\n")).is_ok()
+/// Register a shell with a running daemon. False if there is none to join.
+pub fn register_shell(socket_path: &Path, shell_pid: i32, shell: Shell) -> bool {
+    let wants_signal = u8::from(shell != Shell::Nushell);
+    let ask = || -> std::io::Result<bool> {
+        let mut stream = UnixStream::connect(socket_path)?;
+        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        stream.write_all(format!("REGISTER {shell_pid} {wants_signal}\n").as_bytes())?;
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply)?;
+        Ok(reply == "OK\n")
+    };
+    ask().unwrap_or(false)
 }
 
 /// Force the daemon to stop, regardless of which shells are registered.
@@ -154,11 +225,23 @@ pub fn start_daemon(direnv_cmd: &str, mut ctx: DaemonContext) {
         let _ = remove_file(&ctx.socket_path); // Stale socket
     }
 
+    let Ok((ready_rx, ready_tx)) = pipe() else {
+        eprintln!("direnv-instant: Failed to create pipe");
+        return;
+    };
+
     match unsafe { fork() } {
         Ok(ForkResult::Parent { child }) => {
+            drop(ready_tx);
             let _ = waitpid(child, None);
+            // The shell is blocked on us, so its PID is still its own.
+            let mut fds = FdSet::new();
+            fds.insert(ready_rx.as_fd());
+            let mut timeout = TimeVal::milliseconds(HANDSHAKE_TIMEOUT.as_millis() as i64);
+            let _ = select(None, Some(&mut fds), None, None, Some(&mut timeout));
         }
         Ok(ForkResult::Child) => {
+            drop(ready_rx);
             setsid().expect("Failed to setsid");
             // Double fork to fully daemonize
             match unsafe { fork() } {
@@ -179,7 +262,7 @@ pub fn start_daemon(direnv_cmd: &str, mut ctx: DaemonContext) {
                         dup2_stderr(&devnull).expect("Failed to redirect stderr");
                     }
 
-                    run_direnv(direnv_cmd, &mut ctx);
+                    run_direnv(direnv_cmd, &mut ctx, ready_tx);
                 }
                 Err(e) => {
                     eprintln!("direnv-instant: Second fork failed: {}", e);
@@ -202,70 +285,84 @@ pub fn direnv_export_command(direnv_cmd: &str, shell: Shell) -> Command {
 
 fn handle_socket_commands(
     listener: UnixListener,
-    notify_pids: Arc<Mutex<Vec<i32>>>,
-    should_stop: Arc<AtomicBool>,
+    socket_path: PathBuf,
+    clients: Arc<Mutex<Clients>>,
     pty_master: Arc<Mutex<Option<OwnedFd>>>,
 ) {
+    // One thread per connection: an attached viewer holds its connection open.
     for stream in listener.incoming().flatten() {
-        let mut reader = BufReader::new(&stream);
-        let mut line = String::new();
-        if reader.read_line(&mut line).is_ok() {
-            if let Some(stripped) = line.strip_prefix("NOTIFY ") {
-                if let Ok(pid) = stripped.trim().parse::<i32>() {
-                    let mut pids = notify_pids.lock().expect("Failed to lock");
-                    if !pids.contains(&pid) {
-                        pids.push(pid);
+        let (socket_path, clients, pty_master) =
+            (socket_path.clone(), clients.clone(), pty_master.clone());
+        thread::spawn(move || handle_connection(stream, &socket_path, &clients, &pty_master));
+    }
+}
+
+fn handle_connection(
+    mut stream: UnixStream,
+    socket_path: &Path,
+    clients: &Mutex<Clients>,
+    pty_master: &Mutex<Option<OwnedFd>>,
+) {
+    let mut reader = BufReader::new(&stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_ok() {
+        if let Some(rest) = line.strip_prefix("REGISTER ") {
+            let mut args = rest.split_whitespace();
+            let pid = args.next().and_then(|p| p.parse::<i32>().ok());
+            let wants_signal = args.next() == Some("1");
+            let ok = pid.is_some_and(|pid| {
+                let mut c = clients.lock().expect("Failed to lock");
+                c.register(pid, wants_signal)
+            });
+            let _ = stream.write_all(if ok { b"OK\n" } else { b"ERR\n" });
+        } else if let Some(stripped) = line.strip_prefix("STOP ") {
+            // Pid-scoped stop: ignore pids we never registered, shut
+            // down when the last registered shell detaches.
+            if let Ok(pid) = stripped.trim().parse::<i32>() {
+                let mut c = clients.lock().expect("Failed to lock");
+                if let Some(i) = c.shells.iter().position(|(s, ..)| s.pid == pid) {
+                    c.shells.remove(i);
+                    if c.shells.is_empty() {
+                        c.retire(socket_path);
                     }
                 }
-            } else if let Some(stripped) = line.strip_prefix("STOP ") {
-                // Pid-scoped stop: ignore pids we never registered, shut
-                // down when the last registered shell detaches.
-                if let Ok(pid) = stripped.trim().parse::<i32>() {
-                    let mut pids = notify_pids.lock().expect("Failed to lock");
-                    if let Some(i) = pids.iter().position(|p| *p == pid) {
-                        pids.remove(i);
-                        if pids.is_empty() {
-                            should_stop.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                    }
+            }
+        } else if line.starts_with("STOP") {
+            let mut c = clients.lock().expect("Failed to lock");
+            c.cancelled = true;
+            c.retire(socket_path);
+        } else if line.starts_with("WATCH") {
+            // Send PTY master fd to watch command via SCM_RIGHTS
+            if let Some(ref owned_fd) = *pty_master.lock().expect("Failed to lock") {
+                let iov = [IoSlice::new(b"OK\n")];
+                let fds = [owned_fd.as_raw_fd()];
+                let cmsg = ControlMessage::ScmRights(&fds);
+                if let Err(e) =
+                    sendmsg::<()>(stream.as_raw_fd(), &iov, &[cmsg], MsgFlags::empty(), None)
+                {
+                    eprintln!(
+                        "direnv-instant: Failed to send PTY fd to WATCH client: {}",
+                        e
+                    );
                 }
-            } else if line.starts_with("STOP") {
-                should_stop.store(true, Ordering::Relaxed);
-                break;
-            } else if line.starts_with("WATCH") {
-                // Send PTY master fd to watch command via SCM_RIGHTS
-                if let Some(ref owned_fd) = *pty_master.lock().expect("Failed to lock") {
-                    let iov = [IoSlice::new(b"OK\n")];
-                    let fds = [owned_fd.as_raw_fd()];
-                    let cmsg = ControlMessage::ScmRights(&fds);
-                    if let Err(e) =
-                        sendmsg::<()>(stream.as_raw_fd(), &iov, &[cmsg], MsgFlags::empty(), None)
-                    {
-                        eprintln!(
-                            "direnv-instant: Failed to send PTY fd to WATCH client: {}",
-                            e
-                        );
-                    }
-                } else {
-                    // PTY master not available, send error response
-                    eprintln!("direnv-instant: WATCH requested but PTY master not available");
-                    let iov = [IoSlice::new(b"ERR\n")];
-                    if let Err(e) =
-                        sendmsg::<()>(stream.as_raw_fd(), &iov, &[], MsgFlags::empty(), None)
-                    {
-                        eprintln!(
-                            "direnv-instant: Failed to send error response to WATCH client: {}",
-                            e
-                        );
-                    }
+            } else {
+                // PTY master not available, send error response
+                eprintln!("direnv-instant: WATCH requested but PTY master not available");
+                let iov = [IoSlice::new(b"ERR\n")];
+                if let Err(e) =
+                    sendmsg::<()>(stream.as_raw_fd(), &iov, &[], MsgFlags::empty(), None)
+                {
+                    eprintln!(
+                        "direnv-instant: Failed to send error response to WATCH client: {}",
+                        e
+                    );
                 }
             }
         }
     }
 }
 
-fn run_direnv(direnv_cmd: &str, ctx: &mut DaemonContext) {
+fn run_direnv(direnv_cmd: &str, ctx: &mut DaemonContext, ready: OwnedFd) {
     if let Err(e) = ctx.create_temp_files() {
         eprintln!("direnv-instant: Failed to create temp files: {}", e);
         std::process::exit(1);
@@ -273,24 +370,23 @@ fn run_direnv(direnv_cmd: &str, ctx: &mut DaemonContext) {
     let _cleanup = Cleanup(ctx);
 
     let listener = UnixListener::bind(&ctx.socket_path).expect("Failed to bind socket");
-    // Nushell has no signal handler, so SIGUSR1 would terminate the shell;
-    // skip registering its pid for notification.
-    let notify_pids = Arc::new(Mutex::new(if ctx.shell == Shell::Nushell {
-        vec![]
-    } else {
-        vec![ctx.parent_pid]
-    }));
-    let should_stop = Arc::new(AtomicBool::new(false));
+    let clients = Arc::new(Mutex::new(Clients::default()));
+    clients
+        .lock()
+        .expect("Failed to lock")
+        .register(ctx.parent_pid, ctx.shell != Shell::Nushell);
+    write_state(ctx, "loading", &ctx.temp_stderr);
+    let _ = write(&ready, b"1");
+    drop(ready);
     let pty_master: Arc<Mutex<Option<OwnedFd>>> = Arc::new(Mutex::new(None));
 
-    let notify_clone = notify_pids.clone();
-    let stop_clone = should_stop.clone();
-    let pty_clone = pty_master.clone();
-    thread::spawn(move || handle_socket_commands(listener, notify_clone, stop_clone, pty_clone));
+    let (clients_clone, pty_clone) = (clients.clone(), pty_master.clone());
+    let socket_path = ctx.socket_path.clone();
+    thread::spawn(move || handle_socket_commands(listener, socket_path, clients_clone, pty_clone));
 
     match unsafe { forkpty(Some(&PTY_WINSIZE), None) } {
         Ok(ForkptyResult::Parent { child, master }) => {
-            parent_process(child, master, notify_pids, ctx, should_stop, pty_master)
+            parent_process(child, master, clients, ctx, pty_master)
         }
         Ok(ForkptyResult::Child) => child_process(direnv_cmd, &ctx.temp_file, ctx.shell),
         Err(e) => {
@@ -330,11 +426,11 @@ fn child_process(direnv_cmd: &str, temp_file: &Path, shell: Shell) -> ! {
 fn copy_pty_to_logfile(
     master: &OwnedFd,
     log_file: &mut File,
-    should_stop: &Arc<AtomicBool>,
+    clients: &Mutex<Clients>,
     ctx: &DaemonContext,
+    child: Pid,
+    status: &mut Option<WaitStatus>,
 ) -> bool {
-    use std::time::Instant;
-
     let mux_delay_ms = mux::mux_delay_ms();
 
     let mut buf = [0u8; 8192];
@@ -343,8 +439,23 @@ fn copy_pty_to_logfile(
     let start = Instant::now();
 
     loop {
-        if should_stop.load(Ordering::Relaxed) {
-            return false;
+        {
+            let mut c = clients.lock().expect("Failed to lock");
+            c.reap(&ctx.socket_path);
+            if c.retired {
+                return false;
+            }
+        }
+
+        // Jobs that ignore SIGINT can hold the PTY open after Ctrl-C, so
+        // don't rely on EOF to notice that the build was interrupted.
+        if status.is_none() {
+            *status = waitpid(child, Some(WaitPidFlag::WNOHANG))
+                .ok()
+                .filter(|s| *s != WaitStatus::StillAlive);
+        }
+        if was_interrupted(*status) {
+            return true;
         }
 
         let mut fds = FdSet::new();
@@ -390,12 +501,29 @@ fn copy_pty_to_logfile(
     }
 }
 
+fn was_interrupted(status: Option<WaitStatus>) -> bool {
+    matches!(status, Some(WaitStatus::Signaled(_, Signal::SIGINT, _)))
+}
+
+/// The PTY child leads its own session, so its group holds the whole build.
+fn kill_build(child: Pid) {
+    let _ = killpg(child, Signal::SIGTERM);
+    for _ in 0..20 {
+        let _ = waitpid(child, Some(WaitPidFlag::WNOHANG));
+        if killpg(child, None).is_err() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let _ = killpg(child, Signal::SIGKILL);
+    let _ = waitpid(child, None);
+}
+
 fn parent_process(
     child: Pid,
     master: OwnedFd,
-    notify_pids: Arc<Mutex<Vec<i32>>>,
+    clients: Arc<Mutex<Clients>>,
     ctx: &DaemonContext,
-    should_stop: Arc<AtomicBool>,
     pty_master: Arc<Mutex<Option<OwnedFd>>>,
 ) {
     // Store PTY master fd for WATCH command (duplicate it to keep it alive)
@@ -411,16 +539,29 @@ fn parent_process(
         }
     };
 
-    let completed = copy_pty_to_logfile(&master, &mut log_file, &should_stop, ctx);
+    let (completed, early_status) = {
+        let mut status = None;
+        let done = copy_pty_to_logfile(&master, &mut log_file, &clients, ctx, child, &mut status);
+        (done, status)
+    };
     if !completed {
-        let _ = kill(child, Signal::SIGTERM);
+        kill_build(child);
+        // Abandoned builds restart on the next visit; cancelled ones do not.
+        let cancelled = clients.lock().expect("Failed to lock").cancelled;
+        // A newer daemon may own the state file by now.
+        if !ctx.socket_path.exists() {
+            let state = if cancelled { "cancelled" } else { "abandoned" };
+            write_state(ctx, state, Path::new(""));
+        }
         return;
     }
 
-    let success = matches!(
-        waitpid(child, Some(WaitPidFlag::empty())),
-        Ok(WaitStatus::Exited(_, 0))
-    );
+    let status = early_status.or_else(|| waitpid(child, None).ok());
+    let success = matches!(status, Some(WaitStatus::Exited(_, 0)));
+    let interrupted = was_interrupted(status);
+    if interrupted {
+        kill_build(child);
+    }
 
     // Check if stderr file has actual content (not just empty file we created)
     let has_stderr = ctx
@@ -446,10 +587,39 @@ fn parent_process(
     }
     // Otherwise Cleanup Drop will remove it
 
+    let state = match (interrupted, success, has_env) {
+        (true, _, _) => "cancelled",
+        (_, false, _) => "failed",
+        (_, true, true) => "loaded",
+        (_, true, false) => "unchanged",
+    };
+    let log: &Path = if has_stderr {
+        &ctx.stderr_file
+    } else {
+        Path::new("")
+    };
+    write_state(ctx, state, log);
+    // `ready` marks the last good load, so refreshes stay quiet.
+    let ready = ctx.runtime_dir.join("ready");
+    if success {
+        let _ = std::fs::write(&ready, "");
+    } else {
+        let _ = remove_file(&ready);
+    }
+
+    // Retire first, so nobody joins a daemon that is about to exit.
+    clients
+        .lock()
+        .expect("Failed to lock")
+        .retire(&ctx.socket_path);
+
     // Notify shells if we have anything to show
     if has_stderr || has_env {
-        for pid in notify_pids.lock().expect("Failed to lock").iter() {
-            let _ = kill(Pid::from_raw(*pid), Signal::SIGUSR1);
+        let c = clients.lock().expect("Failed to lock");
+        for (shell, wants_signal) in &c.shells {
+            if *wants_signal {
+                shell.signal(Signal::SIGUSR1);
+            }
         }
     }
 }

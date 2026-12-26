@@ -232,6 +232,8 @@ pub fn run(log_path: &Path, socket_path: &Path) {
                             // EOF on stdin
                             break;
                         }
+                        // Ctrl-] leaves the build running
+                        Ok(n) if buf[..n].contains(&0x1d) => break,
                         Ok(n) => {
                             // Forward input to PTY master
                             let _ = write(pty, &buf[..n]);
