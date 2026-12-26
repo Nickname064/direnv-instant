@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 
+use crate::mux::mux_delay_ms;
 use crate::mux::{self, Multiplexer};
 use crate::proc::Watched;
 use crate::progress::{Bar, current_tty};
@@ -602,6 +603,7 @@ fn parent_process(
     if !completed {
         clients.lock().expect("Failed to lock").shells.clear();
         kill_build(child);
+        let _ = std::fs::copy(&ctx.temp_stderr, ctx.runtime_dir.join("build.log"));
         // Abandoned builds restart on the next visit; cancelled ones do not.
         let cancelled = clients.lock().expect("Failed to lock").cancelled;
         // A newer daemon may own the state file by now.
@@ -657,6 +659,10 @@ fn parent_process(
     write_state(ctx, state, log);
     // `ready` marks the last good load, so refreshes stay quiet.
     let ready = ctx.runtime_dir.join("ready");
+    let slow = started.elapsed() >= Duration::from_millis(mux_delay_ms());
+    if has_stderr && (!success || slow || !ready.exists()) {
+        let _ = std::fs::copy(&ctx.stderr_file, ctx.runtime_dir.join("build.log"));
+    }
     if success {
         let _ = std::fs::write(&ready, "");
     } else {
