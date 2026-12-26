@@ -70,6 +70,16 @@ in
         type = nullOr bool;
         default = null;
       };
+      notifications = mkOption {
+        description = "Notification after a slow load. null detects the terminal.";
+        type = nullOr bool;
+        default = null;
+      };
+      notify_after = mkOption {
+        description = "Seconds a load must take before it notifies. 0 disables notifications.";
+        type = lib.types.ints.unsigned;
+        default = 15;
+      };
       kitty_launch_args = mkOption {
         description = "Arguments passed to kitty launch before the watch command";
         type = listOf str;
@@ -112,6 +122,10 @@ in
               ${optionalString (cfg.settings.progress_bar != null)
                 "--set-default DIRENV_INSTANT_PROGRESS ${if cfg.settings.progress_bar then "1" else "0"}"
               } \
+              ${optionalString (cfg.settings.notifications != null)
+                "--set-default DIRENV_INSTANT_NOTIFY ${if cfg.settings.notifications then "1" else "0"}"
+              } \
+              --set-default DIRENV_INSTANT_NOTIFY_AFTER ${builtins.toString cfg.settings.notify_after} \
               ${optionalString (
                 cfg.settings.debug_log != null
               ) "--set-default DIRENV_INSTANT_DEBUG_LOG '${cfg.settings.debug_log}'"}

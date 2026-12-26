@@ -32,6 +32,15 @@ use crate::shell::Shell;
 /// Quick reloads finish before this and never show a bar.
 const PROGRESS_DELAY: Duration = Duration::from_secs(1);
 const ERROR_LINGER: Duration = Duration::from_secs(3);
+/// Loads at least this long end with a notification. 0 disables it.
+fn notify_after() -> Option<Duration> {
+    let secs = env::var("DIRENV_INSTANT_NOTIFY_AFTER")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(15);
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
 /// How long the daemon waits with no live shell before giving up.
 const ORPHAN_GRACE: Duration = Duration::from_secs(1);
 /// How long `start` waits for the daemon to take hold of the shell's process.
@@ -133,6 +142,7 @@ fn create_temp_file(runtime_dir: &Path, prefix: &str) -> std::io::Result<PathBuf
 pub struct DaemonContext {
     pub parent_pid: i32,
     pub tty: Option<String>,
+    pub envrc_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub socket_path: PathBuf,
     pub env_file: PathBuf,
@@ -163,6 +173,7 @@ impl DaemonContext {
             temp_file: PathBuf::new(),
             temp_stderr: PathBuf::new(),
             runtime_dir,
+            envrc_dir,
             multiplexer: Multiplexer::detect(),
             shell,
         })
@@ -524,13 +535,21 @@ fn copy_pty_to_logfile(
     }
 }
 
-fn finish_progress(clients: &Mutex<Clients>, failed: bool) {
+fn finish_progress(clients: &Mutex<Clients>, failed: bool, notice: Option<&str>) {
     let mut shells = std::mem::take(&mut clients.lock().expect("Failed to lock").shells);
+    if let Some(text) = notice {
+        for bar in shells.iter_mut().filter_map(|s| s.2.as_mut()) {
+            bar.notify(text);
+        }
+    }
     if failed {
         for bar in shells.iter_mut().filter_map(|s| s.2.as_mut()) {
             bar.error();
         }
-        if shells.iter().any(|s| s.2.is_some()) {
+        if shells
+            .iter()
+            .any(|s| s.2.as_ref().is_some_and(Bar::shows_progress))
+        {
             thread::sleep(ERROR_LINGER);
         }
     }
@@ -561,6 +580,7 @@ fn parent_process(
     ctx: &DaemonContext,
     pty_master: Arc<Mutex<Option<OwnedFd>>>,
 ) {
+    let started = Instant::now();
     // Store PTY master fd for WATCH command (duplicate it to keep it alive)
     *pty_master.lock().expect("Failed to lock") = master.try_clone().ok();
 
@@ -658,5 +678,16 @@ fn parent_process(
             }
         }
     }
-    finish_progress(&clients, state == "failed");
+
+    let took = started.elapsed();
+    let notice = notify_after().filter(|after| took >= *after).and_then(|_| {
+        let dir = ctx.envrc_dir.file_name()?.to_string_lossy().into_owned();
+        let what = match state {
+            "failed" => "failed",
+            "cancelled" => return None,
+            _ => "ready",
+        };
+        Some(format!("{dir} {what} after {}s", took.as_secs()))
+    });
+    finish_progress(&clients, state == "failed", notice.as_deref());
 }
